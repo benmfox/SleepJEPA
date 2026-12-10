@@ -167,7 +167,6 @@ cython_debug/
 *.parquet
 *.pth
 */models/
-*.csv
 .vscode
 jobs/**/wandb/
 models*/
