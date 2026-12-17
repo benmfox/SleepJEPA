@@ -27,13 +27,14 @@ class RNNProbingHead(nn.Module):
                  module='GRU', 
                  rnn_dropout=0., 
                  num_rnn_layers=1,
-                 pool='average',
+                 pool='average', # 'average' or 'max' or 'majority'
                  predict_every_n_patches=1,
                  bidirectional=True, 
                  affine=False, 
-                 pre_norm=True,
+                 pre_norm=False,
                  mlp_final_head=False,
-                 linear_dropout=0.
+                 linear_dropout=0.,
+                 variable_channel_callback=None
                  ):
         super().__init__()
         self.input_size = input_size
@@ -47,19 +48,26 @@ class RNNProbingHead(nn.Module):
         self.predict_every_n_patches = predict_every_n_patches
         self.affine = affine
         self.missing_channel_indices = missing_channel_indices
+        self.variable_channel_callback = variable_channel_callback
 
-
-
-        if pre_norm:
-            self.norm_layer = nn.LayerNorm(self.input_size)
+        if self.variable_channel_callback is not None:
+            self.c_in = self.c_in - len(self.variable_channel_callback.indexes_to_add_channels)
+            self.c_in_reshape = len(self.variable_channel_callback.indexes_to_add_channels)
         else:
-            self.norm_layer = nn.Identity()
+            self.c_in_reshape = 0
+
+        # if self.missing_channel_indices is not None:
+        #     # expects : [bs x nvars x d_model x num_patch] 
+        #     self.masked_channel_token_layer = LearnableMaskedChannelTokens(missing_channel_indices=self.missing_channel_indices, d_model=self.input_size) 
+        # else:
+        #     self.masked_channel_token_layer = nn.Identity()
+        self.pre_norm = pre_norm
 
         if self.affine:
-            self.affine_weight = nn.Parameter(torch.ones(c_in))
-            self.affine_bias = nn.Parameter(torch.zeros(c_in))
+            self.affine_weight = nn.Parameter(torch.ones(self.c_in))
+            self.affine_bias = nn.Parameter(torch.zeros(self.c_in))
 
-        self.flatten = nn.Flatten(start_dim=-2, end_dim=-1)
+        self.flatten = nn.Flatten(start_dim=-2, end_dim=-1) # flatten d_model and n channels
 
         if module.lower() == 'gru':
             self.rnn = nn.GRU(input_size=self.input_size * self.c_in, hidden_size=self.hidden_size, num_layers=num_rnn_layers, bias=True, batch_first=True, dropout=rnn_dropout, bidirectional=self.bidirectional)
@@ -87,36 +95,66 @@ class RNNProbingHead(nn.Module):
 
         self.softmax = nn.Softmax(dim=1)
         
-    def forward(self, x, return_softmax=False):
+    def forward(self, x, return_softmax=False, channel_mask=None):
         """
         GRU input expects [bs x seq_len x H_in]
         x: new: [bs * c_in x n patch x d_model] previous: [bs x n channels x d model x n patches]
         """
-        bs = x.size(0) // self.c_in
+        # pass each channel through GRU and concat
         was_nested = x.is_nested
+        bs = x.size(0) // (self.c_in+self.c_in_reshape)
         if was_nested:
-            x = unflatten_dim_from_batch(x, self.c_in)
+            if x.dim() == 3:
+                x = unflatten_dim_from_batch(x, self.c_in+self.c_in_reshape) # [bs x n channels x n patches x d model] 
             lengths = [i.size(1) for i in x.unbind()]
-            x = x.to_padded_tensor(padding=0)
         else:
             lengths = None
-            x = x.reshape(bs, self.c_in, -1, self.input_size)
-        x = self.norm_layer(x)
-        x = x.permute(0,2,3,1)
+            if x.dim() == 3:
+                x = x.reshape(bs, self.c_in+self.c_in_reshape, -1, self.input_size)  # [bs x n channels x n patches x d model]
+        
+        if self.variable_channel_callback is not None:
+            x = self.variable_channel_callback.reverse(x) # remove 0 channel embeddings
+        # if x.dim() == 4:
+        #     x = flatten_dim_to_batch(x, dim=1)
+        if self.pre_norm:
+            x = F.layer_norm(x, (x.size(-1),)) # [bs x n channels x n patches x d model]
+        if was_nested:
+            x = x.to_padded_tensor(padding=0) # not output size specified]
+        #x = self.masked_channel_token_layer(x) # [bs x nvars x d_model x num_patch] 
+        #x = x.transpose(2,3) # [bs x n channels x n patches x d model]
+        x = x.permute(0,2,3,1) # [bs x n patches x d model x n channels]
         if self.affine:
              x = x * self.affine_weight
              x = x + self.affine_bias
-        x = self.flatten(x)
+        #x = x.mean(dim=-1) # [bs x n patches x d model]
+        x = self.flatten(x) # [bs x n patches x n channels * d model]
+        #x = x.transpose(1,2) # [bs x n channels * d model x n patches]
         if was_nested:
             x = pack_padded_sequence(x, lengths, batch_first=True, enforce_sorted=False)
-        x,hidden = self.rnn(x)
+        x,hidden = self.rnn(x) # [bs x n patches x hidden_size]
 
         if was_nested:
+            # note that we cannot convert back to a nested tensor because of backprop errors through RNN
+            # however, if the batch max length is short, all in the batch will be short, so it is still necessary to pad at some point
 
             x, _ = pad_packed_sequence(x, batch_first=True, padding_value=0, total_length=max(lengths))
-        x = self.linear_head(x)
+            #x_list = [x[i, :length, :].contiguous() for i, length in enumerate(lengths)]
+            #x = torch.nested.as_nested_tensor(x_list, layout=torch.jagged)
         x = x.transpose(1,2)
         x = self.pool_layer(x)
+        x = x.transpose(1,2)
+        x = self.linear_head(x) # [bs x n patches x n classes]
+        x = x.transpose(1,2)
+        #x = self.pool_layer(x)
+        # if x.is_nested:
+        #     x_list = list(x.unbind())
+        #     for i, x_i in enumerate(x_list):
+        #         t = self.pool_layer(x_i)
+        #         t = t.transpose(0,1) # to ensure correct jagged dim is assigned
+        #         x_list[i] = t
+        #     x = torch.nested.as_nested_tensor(x_list, layout=torch.jagged)
+        #     x = x.transpose(1,2).to_padded_tensor(padding=0)
+        # else:
         if return_softmax:
             x = self.softmax(x)
         return x
